@@ -266,8 +266,9 @@ func googleCallback() http.Handler {
 }
 
 func validateKey(key string) error {
-	if !strings.HasPrefix(key, "ssh-ed25519") {
-		return fmt.Errorf("The key must be of type ssh-ed25519")
+	fields := strings.Fields(key)
+	if len(fields) < 2 || fields[0] != "ssh-ed25519" {
+		return fmt.Errorf("The key must be of type ssh-ed25519 with a key body")
 	}
 	if len(key) > 500 {
 		return fmt.Errorf("The key string must be less then 500 chars")
@@ -295,7 +296,7 @@ func submit(adminClient *http.Client) http.Handler {
 		}
 
 		// strip the comment and replace with email
-		keyParts := strings.Split(key, " ")
+		keyParts := strings.Fields(key)
 		key = keyParts[0] + " " + keyParts[1] + " " + email
 
 		userKeysURI := fmt.Sprintf("%s/%s", adminUserURL, email)
