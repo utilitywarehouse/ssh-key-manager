@@ -45,6 +45,7 @@ var (
 	googleClientSecret = os.Getenv("SKM_CLIENT_SECRET")
 	googleCallbackURL  = os.Getenv("SKM_CALLBACK_URL")
 	googleAdminEmail   = os.Getenv("SKM_ADMIN_EMAIL")
+	allowedDomainsEnv  = os.Getenv("SKM_ALLOWED_DOMAINS")
 	awsBucket          = os.Getenv("SKM_AWS_BUCKET")
 	saKeyLoc           = os.Getenv("SKM_SA_KEY_LOC")
 	groups             = os.Getenv("SKM_GROUPS")
@@ -53,7 +54,8 @@ var (
 
 	syncMutex = &sync.RWMutex{}
 
-	emailRegex = regexp.MustCompile(emailRegexStr)
+	emailRegex     = regexp.MustCompile(emailRegexStr)
+	allowedDomains []string
 )
 
 type userInfo struct {
@@ -93,6 +95,12 @@ func validate() {
 	// Admin email string
 	if len(googleAdminEmail) > 254 || !emailRegex.MatchString(googleAdminEmail) {
 		log.Fatalln(googleAdminEmail + " is not a valid email address")
+	}
+
+	// Allowed login domains
+	allowedDomains = strings.Fields(allowedDomainsEnv)
+	if len(allowedDomains) == 0 {
+		log.Fatalln("SKM_ALLOWED_DOMAINS must not be empty")
 	}
 
 	// AWS S3 bucket
@@ -185,14 +193,27 @@ func getUserEmail(accessToken string) (string, error) {
 	if !emailVerified(ui.EmailVerified) {
 		return "", fmt.Errorf("google account email is not verified")
 	}
-	allowedDomain := googleAdminEmail[strings.LastIndex(googleAdminEmail, "@")+1:]
-	if !strings.EqualFold(ui.HD, allowedDomain) {
-		return "", fmt.Errorf("google account is not in the allowed domain")
-	}
 	if ui.Email == "" || !emailRegex.MatchString(ui.Email) {
 		return "", fmt.Errorf("google token does not contain a valid email")
 	}
+	emailDomain := ui.Email[strings.LastIndex(ui.Email, "@")+1:]
+	if !allowedDomainMatch(emailDomain) {
+		return "", fmt.Errorf("google account is not in an allowed domain")
+	}
+	// tokeninfo does not always include hd; when present it must match too.
+	if ui.HD != "" && !allowedDomainMatch(ui.HD) {
+		return "", fmt.Errorf("google account is not in an allowed domain")
+	}
 	return ui.Email, nil
+}
+
+func allowedDomainMatch(domain string) bool {
+	for _, d := range allowedDomains {
+		if strings.EqualFold(d, domain) {
+			return true
+		}
+	}
+	return false
 }
 
 func emailVerified(v interface{}) bool {
