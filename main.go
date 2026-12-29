@@ -21,7 +21,7 @@ import (
 const (
 	oauthURL       = "https://accounts.google.com/o/oauth2/auth?redirect_uri=%s&response_type=code&client_id=%s&scope=openid+email+profile&approval_prompt=force&access_type=offline"
 	tokenURL       = "https://oauth2.googleapis.com/token"
-	userInfoURL    = "https://www.googleapis.com/oauth2/v3/userinfo"
+	tokenInfoURL   = "https://www.googleapis.com/oauth2/v3/tokeninfo"
 	adminUserURL   = "https://www.googleapis.com/admin/directory/v1/users"
 	sshKeyPostBody = `{"customSchemas":{"keys":{"ssh":"%s"}}}`
 	form           = `<!DOCTYPE html>
@@ -57,7 +57,10 @@ var (
 )
 
 type userInfo struct {
-	Email string `json:"email"`
+	Aud           string      `json:"aud"`
+	Email         string      `json:"email"`
+	EmailVerified interface{} `json:"email_verified"`
+	HD            string      `json:"hd"`
 }
 
 type tokenResponse struct {
@@ -153,28 +156,53 @@ func getTokens(clientID, clientSecret, code string) (*tokenResponse, error) {
 }
 
 func getUserEmail(accessToken string) (string, error) {
-	uri, _ := url.Parse(userInfoURL)
+	uri, _ := url.Parse(tokenInfoURL)
 	q := uri.Query()
-	q.Set("alt", "json")
 	q.Set("access_token", accessToken)
 	uri.RawQuery = q.Encode()
 	resp, err := http.Get(uri.String())
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("google - request to tokeninfo failed")
 	}
 	defer func() {
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 	}()
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("google - unexpected response: %d calling %s", resp.StatusCode, uri.String())
+		return "", fmt.Errorf("google - unexpected response: %d calling tokeninfo", resp.StatusCode)
 	}
 	ui := &userInfo{}
 	err = json.NewDecoder(resp.Body).Decode(ui)
 	if err != nil {
 		return "", err
 	}
+	// The token must have been issued to this application, not to any other
+	// OAuth client that also has the email scope. tokeninfo validates the
+	// token with Google and reports its audience in the aud claim.
+	if ui.Aud != googleClientID {
+		return "", fmt.Errorf("google token was not issued to this application")
+	}
+	if !emailVerified(ui.EmailVerified) {
+		return "", fmt.Errorf("google account email is not verified")
+	}
+	allowedDomain := googleAdminEmail[strings.LastIndex(googleAdminEmail, "@")+1:]
+	if !strings.EqualFold(ui.HD, allowedDomain) {
+		return "", fmt.Errorf("google account is not in the allowed domain")
+	}
+	if ui.Email == "" || !emailRegex.MatchString(ui.Email) {
+		return "", fmt.Errorf("google token does not contain a valid email")
+	}
 	return ui.Email, nil
+}
+
+func emailVerified(v interface{}) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return x == "true"
+	}
+	return false
 }
 
 func authenticatedClient() (client *http.Client) {
