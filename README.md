@@ -17,6 +17,7 @@ Required environment variables:
 | SKM_SA_KEY_LOC            | /etc/skm/sa-key.json            | Location on disk where Google service account key is (json format)             |
 | SKM_GROUPS                | "group@gsuite-domain.com"       | comma seperated list of groups that will be synced to s3                       |
 | SKM_ADMIN_EMAIL           | "admin-user@gsuite-domain.com"  | A G-Suite admin user                       |
+| SKM_ALLOWED_DOMAINS       | "gsuite-domain.com" | Space-separated list of email domains allowed to submit SSH keys            |
 
 You will also need to configure the appropriate AWS credentials for your
 environment, as detailed [on this

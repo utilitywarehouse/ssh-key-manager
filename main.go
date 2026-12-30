@@ -21,7 +21,7 @@ import (
 const (
 	oauthURL       = "https://accounts.google.com/o/oauth2/auth?redirect_uri=%s&response_type=code&client_id=%s&scope=openid+email+profile&approval_prompt=force&access_type=offline"
 	tokenURL       = "https://oauth2.googleapis.com/token"
-	userInfoURL    = "https://www.googleapis.com/oauth2/v3/userinfo"
+	tokenInfoURL   = "https://www.googleapis.com/oauth2/v3/tokeninfo"
 	adminUserURL   = "https://www.googleapis.com/admin/directory/v1/users"
 	sshKeyPostBody = `{"customSchemas":{"keys":{"ssh":"%s"}}}`
 	form           = `<!DOCTYPE html>
@@ -45,6 +45,7 @@ var (
 	googleClientSecret = os.Getenv("SKM_CLIENT_SECRET")
 	googleCallbackURL  = os.Getenv("SKM_CALLBACK_URL")
 	googleAdminEmail   = os.Getenv("SKM_ADMIN_EMAIL")
+	allowedDomainsEnv  = os.Getenv("SKM_ALLOWED_DOMAINS")
 	awsBucket          = os.Getenv("SKM_AWS_BUCKET")
 	saKeyLoc           = os.Getenv("SKM_SA_KEY_LOC")
 	groups             = os.Getenv("SKM_GROUPS")
@@ -53,11 +54,15 @@ var (
 
 	syncMutex = &sync.RWMutex{}
 
-	emailRegex = regexp.MustCompile(emailRegexStr)
+	emailRegex     = regexp.MustCompile(emailRegexStr)
+	allowedDomains []string
 )
 
 type userInfo struct {
-	Email string `json:"email"`
+	Aud           string      `json:"aud"`
+	Email         string      `json:"email"`
+	EmailVerified interface{} `json:"email_verified"`
+	HD            string      `json:"hd"`
 }
 
 type tokenResponse struct {
@@ -90,6 +95,12 @@ func validate() {
 	// Admin email string
 	if len(googleAdminEmail) > 254 || !emailRegex.MatchString(googleAdminEmail) {
 		log.Fatalln(googleAdminEmail + " is not a valid email address")
+	}
+
+	// Allowed login domains
+	allowedDomains = strings.Fields(allowedDomainsEnv)
+	if len(allowedDomains) == 0 {
+		log.Fatalln("SKM_ALLOWED_DOMAINS must not be empty")
 	}
 
 	// AWS S3 bucket
@@ -153,28 +164,66 @@ func getTokens(clientID, clientSecret, code string) (*tokenResponse, error) {
 }
 
 func getUserEmail(accessToken string) (string, error) {
-	uri, _ := url.Parse(userInfoURL)
+	uri, _ := url.Parse(tokenInfoURL)
 	q := uri.Query()
-	q.Set("alt", "json")
 	q.Set("access_token", accessToken)
 	uri.RawQuery = q.Encode()
 	resp, err := http.Get(uri.String())
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("google - request to tokeninfo failed")
 	}
 	defer func() {
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 	}()
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("google - unexpected response: %d calling %s", resp.StatusCode, uri.String())
+		return "", fmt.Errorf("google - unexpected response: %d calling tokeninfo", resp.StatusCode)
 	}
 	ui := &userInfo{}
 	err = json.NewDecoder(resp.Body).Decode(ui)
 	if err != nil {
 		return "", err
 	}
+	// The token must have been issued to this application, not to any other
+	// OAuth client that also has the email scope. tokeninfo validates the
+	// token with Google and reports its audience in the aud claim.
+	if ui.Aud != googleClientID {
+		return "", fmt.Errorf("google token was not issued to this application")
+	}
+	if !emailVerified(ui.EmailVerified) {
+		return "", fmt.Errorf("google account email is not verified")
+	}
+	if ui.Email == "" || !emailRegex.MatchString(ui.Email) {
+		return "", fmt.Errorf("google token does not contain a valid email")
+	}
+	emailDomain := ui.Email[strings.LastIndex(ui.Email, "@")+1:]
+	if !allowedDomainMatch(emailDomain) {
+		return "", fmt.Errorf("google account is not in an allowed domain")
+	}
+	// tokeninfo does not always include hd; when present it must match too.
+	if ui.HD != "" && !allowedDomainMatch(ui.HD) {
+		return "", fmt.Errorf("google account is not in an allowed domain")
+	}
 	return ui.Email, nil
+}
+
+func allowedDomainMatch(domain string) bool {
+	for _, d := range allowedDomains {
+		if strings.EqualFold(d, domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func emailVerified(v interface{}) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return x == "true"
+	}
+	return false
 }
 
 func authenticatedClient() (client *http.Client) {
@@ -217,8 +266,9 @@ func googleCallback() http.Handler {
 }
 
 func validateKey(key string) error {
-	if !strings.HasPrefix(key, "ssh-ed25519") {
-		return fmt.Errorf("The key must be of type ssh-ed25519")
+	fields := strings.Fields(key)
+	if len(fields) < 2 || fields[0] != "ssh-ed25519" {
+		return fmt.Errorf("The key must be of type ssh-ed25519 with a key body")
 	}
 	if len(key) > 500 {
 		return fmt.Errorf("The key string must be less then 500 chars")
@@ -246,7 +296,7 @@ func submit(adminClient *http.Client) http.Handler {
 		}
 
 		// strip the comment and replace with email
-		keyParts := strings.Split(key, " ")
+		keyParts := strings.Fields(key)
 		key = keyParts[0] + " " + keyParts[1] + " " + email
 
 		userKeysURI := fmt.Sprintf("%s/%s", adminUserURL, email)
